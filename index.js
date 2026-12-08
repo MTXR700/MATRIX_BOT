@@ -231,9 +231,14 @@ client.on(Events.GuildMemberAdd, async (member) => {
 // ------------------------------------------------------------
 // الفويس (البوت يفضل قاعد في روم صوتي)
 // ------------------------------------------------------------
+const voiceStarted = new Map(); // guildId -> وقت بداية الاتصال
+
 function connectVoice(guild, channelId) {
   const channel = guild.channels.cache.get(channelId);
   if (!channel || !channel.isVoiceBased()) return false;
+
+  const old = getVoiceConnection(guild.id);
+  if (old) old.destroy();
 
   const connection = joinVoiceChannel({
     channelId: channel.id,
@@ -241,6 +246,11 @@ function connectVoice(guild, channelId) {
     adapterCreator: guild.voiceAdapterCreator,
     selfDeaf: true,
     selfMute: false,
+  });
+  voiceStarted.set(guild.id, Date.now());
+
+  connection.on("stateChange", (o, n) => {
+    console.log(`Voice: ${o.status} -> ${n.status}`);
   });
 
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
@@ -252,14 +262,35 @@ function connectVoice(guild, channelId) {
       ]);
     } catch {
       if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
-      const wanted = guildCfg(guild.id).voiceChannel;
-      if (wanted) setTimeout(() => connectVoice(guild, wanted), 5000);
     }
   });
 
   connection.on("error", (err) => console.error("Voice error:", err.message));
   return true;
 }
+
+// حارس: كل 15 ثانية يتأكد إن البوت في الروم المطلوب ويرجّعه لو خرج
+function ensureVoice() {
+  for (const guild of client.guilds.cache.values()) {
+    const wanted = guildCfg(guild.id).voiceChannel;
+    if (!wanted) continue;
+
+    const connection = getVoiceConnection(guild.id);
+    const status = connection?.state.status;
+    const inChannel = guild.members.me?.voice?.channelId === wanted;
+
+    const connecting =
+      status === VoiceConnectionStatus.Signalling || status === VoiceConnectionStatus.Connecting;
+    const startedRecently = Date.now() - (voiceStarted.get(guild.id) || 0) < 30000;
+    if (connecting && startedRecently) continue; // لسه بيحاول يتصل
+
+    if (!connection || status === VoiceConnectionStatus.Destroyed || !inChannel) {
+      console.log("رجّعت البوت للفويس");
+      connectVoice(guild, wanted);
+    }
+  }
+}
+setInterval(ensureVoice, 15 * 1000);
 
 // ------------------------------------------------------------
 // الصلاحيات
@@ -641,12 +672,7 @@ const commands = {
 // ------------------------------------------------------------
 client.once(Events.ClientReady, () => {
   console.log(`${BOT_NAME} شغال كـ ${client.user.tag}`);
-
-  // يرجع للفويس بعد أي ريستارت
-  for (const guild of client.guilds.cache.values()) {
-    const voiceChannel = guildCfg(guild.id).voiceChannel;
-    if (voiceChannel) connectVoice(guild, voiceChannel);
-  }
+  ensureVoice(); // يرجع للفويس بعد أي ريستارت
 });
 
 client.on(Events.MessageCreate, async (message) => {
