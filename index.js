@@ -12,6 +12,11 @@ const {
   PermissionsBitField,
   EmbedBuilder,
   Events,
+  ChannelType,
+  ButtonBuilder,
+  ButtonStyle,
+  ActionRowBuilder,
+  AttachmentBuilder,
 } = require("discord.js");
 const {
   joinVoiceChannel,
@@ -153,6 +158,7 @@ async function applyLevelRoles(member, level) {
   const cfg = guildCfg(member.guild.id);
   const botMember = member.guild.members.me;
   if (!botMember) return;
+  if (cfg.jailed?.[member.id]) return; // المسجون مياخدش رولات
 
   for (const [lvl, roleId] of Object.entries(cfg.levelRoles)) {
     if (level < Number(lvl) || member.roles.cache.has(roleId)) continue;
@@ -217,6 +223,12 @@ async function sendWelcome(member) {
 client.on(Events.GuildMemberAdd, async (member) => {
   if (member.user.bot) return;
   const cfg = guildCfg(member.guild.id);
+
+  // لو كان مسجون وخرج ودخل تاني، نرجّعه السجن
+  if (cfg.jailed?.[member.id] && cfg.jailRole) {
+    await member.roles.add(cfg.jailRole, "رجع وهو مسجون").catch(console.error);
+    return;
+  }
 
   if (cfg.autoRole) {
     const role = member.guild.roles.cache.get(cfg.autoRole);
@@ -293,6 +305,192 @@ function ensureVoice() {
 setInterval(ensureVoice, 15 * 1000);
 
 // ------------------------------------------------------------
+// السجن (Jail)
+// ------------------------------------------------------------
+// بيعمل رولة Jail (لو مش موجودة) ويقفل كل الرومات عليها ما عدا الرومين المحددين
+async function setupJail(guild, textChannel, voiceChannel) {
+  const cfg = guildCfg(guild.id);
+  let role = cfg.jailRole && guild.roles.cache.get(cfg.jailRole);
+  if (!role) {
+    role = await guild.roles.create({
+      name: "Jail",
+      color: 0x808080,
+      permissions: [],
+      reason: "رولة السجن",
+    });
+  }
+  cfg.jailRole = role.id;
+  cfg.jailText = textChannel.id;
+  cfg.jailVoice = voiceChannel ? voiceChannel.id : null;
+  scheduleSave();
+
+  const allowed = new Set([textChannel.id, voiceChannel?.id].filter(Boolean));
+  const channels = await guild.channels.fetch();
+  let failed = 0;
+  for (const channel of channels.values()) {
+    if (!channel?.permissionOverwrites) continue;
+    try {
+      if (allowed.has(channel.id)) {
+        await channel.permissionOverwrites.edit(
+          role,
+          channel.isVoiceBased()
+            ? { ViewChannel: true, Connect: true, Speak: true }
+            : { ViewChannel: true, SendMessages: true, ReadMessageHistory: true }
+        );
+      } else {
+        await channel.permissionOverwrites.edit(role, { ViewChannel: false });
+      }
+    } catch {
+      failed++;
+    }
+  }
+  return { role, failed };
+}
+
+// أي روم جديد يتعمل، رولة السجن ما تشوفوش
+client.on(Events.ChannelCreate, async (channel) => {
+  if (!channel.guild || !channel.permissionOverwrites) return;
+  const role = channel.guild.roles.cache.get(guildCfg(channel.guild.id).jailRole);
+  if (role) await channel.permissionOverwrites.edit(role, { ViewChannel: false }).catch(() => {});
+});
+
+async function jailMember(guild, member, reason, by) {
+  const cfg = guildCfg(guild.id);
+  const jailRole = cfg.jailRole && guild.roles.cache.get(cfg.jailRole);
+  if (!jailRole || !cfg.jailText) return { error: "السجن لسه متظبطش. استخدم `/jailsetup` الأول." };
+  cfg.jailed ||= {};
+  if (cfg.jailed[member.id]) return { error: "العضو ده مسجون بالفعل." };
+  if (member.id === guild.ownerId || member.id === client.user.id) {
+    return { error: "مش ينفع أسجن الحساب ده." };
+  }
+  if (!member.manageable) {
+    return { error: "مش عارف أعدّل رولات العضو ده (تأكد إن رتبة البوت أعلى من رتبته)." };
+  }
+
+  // الرولات اللي نقدر نشيلها نحفظها، واللي مش نقدر (Boost أو أعلى من البوت) تفضل
+  const botTop = guild.members.me.roles.highest.position;
+  const others = member.roles.cache.filter((r) => r.id !== guild.id);
+  const removable = others.filter((r) => !r.managed && r.position < botTop);
+  const keep = others.filter((r) => !removable.has(r.id));
+
+  await member.roles.set([...keep.keys(), jailRole.id], `سجن: ${reason}`);
+  cfg.jailed[member.id] = { roles: [...removable.keys()], reason, by, at: Date.now() };
+  scheduleSave();
+
+  if (member.voice.channel) {
+    const jailVoice = cfg.jailVoice && guild.channels.cache.get(cfg.jailVoice);
+    await (jailVoice ? member.voice.setChannel(jailVoice) : member.voice.disconnect()).catch(() => {});
+  }
+  guild.channels.cache.get(cfg.jailText)?.send(`🔒 ${member} اتسجن — السبب: ${reason}`).catch(() => {});
+  return { ok: true };
+}
+
+async function unjailMember(guild, userId) {
+  const cfg = guildCfg(guild.id);
+  const record = cfg.jailed?.[userId];
+  if (!record) return { error: "العضو ده مش مسجون." };
+
+  const member = await guild.members.fetch(userId).catch(() => null);
+  if (member) {
+    const botTop = guild.members.me.roles.highest.position;
+    const current = member.roles.cache
+      .filter((r) => r.id !== guild.id && r.id !== cfg.jailRole)
+      .map((r) => r.id);
+    const restore = record.roles.filter((id) => {
+      const r = guild.roles.cache.get(id);
+      return r && !r.managed && r.position < botTop;
+    });
+    await member.roles.set([...new Set([...current, ...restore])], "فك السجن");
+  }
+  delete cfg.jailed[userId];
+  scheduleSave();
+  guild.channels.cache.get(cfg.jailText)?.send(`🔓 <@${userId}> اتفك سجنه.`).catch(() => {});
+  return { ok: true };
+}
+
+// ------------------------------------------------------------
+// التذاكر (Tickets)
+// ------------------------------------------------------------
+const TICKET_TYPES = {
+  support: { label: "دعم فني", emoji: "🛠️" },
+  report: { label: "بلاغ", emoji: "🚨" },
+  other: { label: "استفسار / أخرى", emoji: "💬" },
+};
+
+function ticketPanelPayload(title, description) {
+  const embed = new EmbedBuilder()
+    .setColor(EMBED_COLOR)
+    .setTitle(title || "🎫 الدعم الفني")
+    .setDescription(description || "اضغط على الزرار المناسب لفتح تذكرة، وفريق الدعم هيرد عليك.");
+  const row = new ActionRowBuilder().addComponents(
+    Object.entries(TICKET_TYPES).map(([key, t]) =>
+      new ButtonBuilder()
+        .setCustomId(`ticket_open:${key}`)
+        .setLabel(t.label)
+        .setEmoji(t.emoji)
+        .setStyle(ButtonStyle.Primary)
+    )
+  );
+  return { embeds: [embed], components: [row] };
+}
+
+async function openTicket(guild, user, typeKey) {
+  const t = guildCfg(guild.id).ticket;
+  if (!t?.staffRole) return { error: "نظام التذاكر لسه متظبطش. استخدم `/ticket setup`." };
+  const type = TICKET_TYPES[typeKey] || TICKET_TYPES.other;
+
+  const existing = guild.channels.cache.find((c) => c.topic === `ticket:${user.id}`);
+  if (existing) return { error: `عندك تذكرة مفتوحة بالفعل: ${existing}` };
+
+  const F = PermissionsBitField.Flags;
+  const safe = user.username.toLowerCase().replace(/[^a-z0-9]/g, "") || user.id.slice(-4);
+  const channel = await guild.channels.create({
+    name: `${typeKey in TICKET_TYPES ? typeKey : "other"}-${safe}`.slice(0, 90),
+    type: ChannelType.GuildText,
+    parent: t.category || undefined,
+    topic: `ticket:${user.id}`,
+    permissionOverwrites: [
+      { id: guild.id, deny: [F.ViewChannel] },
+      { id: user.id, allow: [F.ViewChannel, F.SendMessages, F.ReadMessageHistory, F.AttachFiles, F.EmbedLinks] },
+      { id: t.staffRole, allow: [F.ViewChannel, F.SendMessages, F.ReadMessageHistory, F.AttachFiles, F.ManageMessages] },
+      { id: client.user.id, allow: [F.ViewChannel, F.SendMessages, F.ReadMessageHistory, F.ManageChannels] },
+    ],
+  });
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("ticket_close").setLabel("قفل التذكرة").setEmoji("🔒").setStyle(ButtonStyle.Danger)
+  );
+  const embed = new EmbedBuilder()
+    .setColor(EMBED_COLOR)
+    .setTitle(`${type.emoji} ${type.label}`)
+    .setDescription("اكتب مشكلتك أو طلبك بالتفصيل، وفريق الدعم هيرد عليك قريب.");
+  await channel.send({ content: `${user} <@&${t.staffRole}>`, embeds: [embed], components: [row] });
+  return { channel };
+}
+
+async function closeTicket(channel, closerTag) {
+  const t = guildCfg(channel.guild.id).ticket;
+  const logChannel = t?.log && channel.guild.channels.cache.get(t.log);
+  if (logChannel) {
+    const msgs = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+    if (msgs) {
+      const text =
+        [...msgs.values()]
+          .reverse()
+          .map((m) => `[${m.createdAt.toISOString()}] ${m.author.tag}: ${m.content}${m.attachments.size ? " [مرفقات]" : ""}`)
+          .join("\n") || "(فاضية)";
+      await logChannel
+        .send({
+          content: `🗂️ تذكرة **${channel.name}** اتقفلت بواسطة ${closerTag}`,
+          files: [new AttachmentBuilder(Buffer.from(text, "utf8"), { name: `${channel.name}.txt` })],
+        })
+        .catch(console.error);
+    }
+  }
+  setTimeout(() => channel.delete("تم قفل التذكرة").catch(console.error), 5000);
+}
+
+// ------------------------------------------------------------
 // الصلاحيات
 // ------------------------------------------------------------
 function getPerms(message) {
@@ -344,6 +542,14 @@ const commands = {
             "`!levelrole 5 @role` — رولة عند ليفل معين\n" +
             "`!removelevelrole 5` — حذف رولة ليفل\n" +
             "`!join` / `!leave` — البوت يدخل/يطلع من الفويس",
+        },
+        {
+          name: "🔒 السجن والتذاكر",
+          value:
+            "`!jail @member [سبب]` — سجن عضو\n" +
+            "`!unjail @member` — فك السجن\n" +
+            "`!jailsetup #روم-السجن [#روم-صوتي]` — ظبط السجن\n" +
+            "التذاكر بتتظبط من `/ticket setup` و`/ticket panel`",
         },
         {
           name: "👑 الأونر فقط",
@@ -498,6 +704,39 @@ const commands = {
       console.error(err);
       return message.reply("حصل خطأ أثناء تنفيذ البان.");
     }
+  },
+
+  // ---------- السجن ----------
+  async jail(message, args, p) {
+    if (!p.canTimeout) return message.reply("السجن مخصص للأونر أو أصحاب صلاحية Moderate Members.");
+    const member = message.mentions.members.first();
+    const reason = args.slice(1).join(" ") || "من غير سبب";
+    if (!member) return message.reply("اكتب الأمر صح كده: `!jail @member [السبب]`");
+    const r = await jailMember(message.guild, member, reason, message.author.tag);
+    return message.reply(r.error || `🔒 تم سجن ${member} — السبب: ${reason}`);
+  },
+
+  async unjail(message, args, p) {
+    if (!p.canTimeout) return message.reply("فك السجن مخصص للأونر أو أصحاب صلاحية Moderate Members.");
+    const user = message.mentions.users.first();
+    if (!user) return message.reply("اكتب الأمر صح كده: `!unjail @member`");
+    const r = await unjailMember(message.guild, user.id);
+    return message.reply(r.error || `🔓 تم فك السجن عن ${user}`);
+  },
+
+  async jailsetup(message, args, p) {
+    if (!p.canConfig) return message.reply("الأمر ده لأصحاب صلاحية Manage Server.");
+    const chans = [...message.mentions.channels.values()];
+    const text = chans.find((c) => !c.isVoiceBased());
+    const voice = chans.find((c) => c.isVoiceBased());
+    if (!text) return message.reply("اكتب الأمر صح كده: `!jailsetup #روم-السجن [#روم-صوتي]`");
+
+    const waiting = await message.reply("⏳ بظبط السجن، ممكن ياخد شوية...");
+    const { role, failed } = await setupJail(message.guild, text, voice);
+    return waiting.edit(
+      `✅ السجن جاهز. رولة **${role.name}** تشوف ${text}${voice ? ` و ${voice}` : ""} بس.` +
+        (failed ? `\n⚠️ ${failed} روم معرفتش أعدّل صلاحياته (تأكد إن البوت معاه Manage Channels).` : "")
+    );
   },
 
   // ---------- تحكم الأونر ----------
@@ -741,6 +980,29 @@ client.on(Events.MessageCreate, async (message) => {
   const gained = Math.floor(Math.random() * (XP_MAX - XP_MIN + 1)) + XP_MIN;
   const newLevel = addXp(message.guild.id, message.author.id, gained);
   if (newLevel) await handleLevelUp(message.member, newLevel, message.channel);
+});
+
+// أوامر السلاش (/) — موجودة في ملف slash.js
+require("./slash")({
+  client,
+  ownerID,
+  guildCfg,
+  scheduleSave,
+  sendWelcome,
+  connectVoice,
+  getLevels: () => levels,
+  xpForLevel,
+  totalXp,
+  EMBED_COLOR,
+  BOT_NAME,
+  jailMember,
+  unjailMember,
+  setupJail,
+  openTicket,
+  closeTicket,
+  ticketPanelPayload,
+  toggleAntiLink: () => (antiLinkEnabled = !antiLinkEnabled),
+  toggleAntiSpam: () => (antiSpamEnabled = !antiSpamEnabled),
 });
 
 client.login(botToken);
