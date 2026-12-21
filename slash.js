@@ -52,6 +52,7 @@ module.exports = function setupSlash(ctx) {
   // تعريف الأوامر
   // ----------------------------------------------------------
   const commandData = [
+    ...(ctx.extraCommands || []),
     new SlashCommandBuilder().setName("help").setDescription("عرض كل الأوامر"),
 
     new SlashCommandBuilder()
@@ -282,6 +283,7 @@ module.exports = function setupSlash(ctx) {
   // تنفيذ الأوامر
   // ----------------------------------------------------------
   const handlers = {
+    ...(ctx.extraHandlers || {}),
     async help(i) {
       const embed = new EmbedBuilder()
         .setColor(EMBED_COLOR)
@@ -599,6 +601,8 @@ module.exports = function setupSlash(ctx) {
     if (!handler) return;
 
     try {
+      const denied = ctx.guard ? await ctx.guard(i) : null;
+      if (denied) return reply(i, denied);
       await handler(i);
     } catch (err) {
       console.error(`خطأ في /${i.commandName}:`, err);

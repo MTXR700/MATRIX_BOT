@@ -50,6 +50,7 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildVoiceStates, // للفويس واللفلات في الفويس
+    GatewayIntentBits.GuildModeration, // لمراقبة الباند (الحماية)
   ],
 });
 
@@ -224,6 +225,9 @@ client.on(Events.GuildMemberAdd, async (member) => {
   if (member.user.bot) return;
   const cfg = guildCfg(member.guild.id);
 
+  // نظام الحماية: حساب جديد / ريد (لو اتطرد منكملش)
+  if (await protection.screenJoin(member)) return;
+
   // لو كان مسجون وخرج ودخل تاني، نرجّعه السجن
   if (cfg.jailed?.[member.id] && cfg.jailRole) {
     await member.roles.add(cfg.jailRole, "رجع وهو مسجون").catch(console.error);
@@ -233,8 +237,15 @@ client.on(Events.GuildMemberAdd, async (member) => {
   if (cfg.autoRole) {
     const role = member.guild.roles.cache.get(cfg.autoRole);
     const botMember = member.guild.members.me;
-    if (role && botMember && role.position < botMember.roles.highest.position) {
-      await member.roles.add(role, "Auto role").catch(console.error);
+    if (!role) {
+      protection.log(member.guild, "الأوتو رول", "الرولة المحددة اتمسحت. حدد رولة جديدة بـ `/autorole set`.", 0xffaa00);
+    } else if (!botMember || role.managed || role.position >= botMember.roles.highest.position) {
+      protection.log(member.guild, "الأوتو رول", "مقدرتش أدي رولة **" + role.name + "** لـ " + member + " لأن رتبتها أعلى من رتبة البوت.", 0xffaa00);
+    } else {
+      await member.roles.add(role, "Auto role").catch((err) => {
+        console.error(err);
+        protection.log(member.guild, "فشل الأوتو رول", member + ": " + err.message, 0xffaa00);
+      });
     }
   }
   await sendWelcome(member);
@@ -412,9 +423,11 @@ async function unjailMember(guild, userId) {
 // التذاكر (Tickets)
 // ------------------------------------------------------------
 const TICKET_TYPES = {
-  support: { label: "دعم فني", emoji: "🛠️" },
-  report: { label: "بلاغ", emoji: "🚨" },
-  other: { label: "استفسار / أخرى", emoji: "💬" },
+  support: { label: "دعم فني", emoji: "🛠️", desc: "اكتب مشكلتك بالتفصيل، وفريق الدعم هيرد عليك." },
+  complaint: { label: "شكوى", emoji: "📢", desc: "اكتب شكواك بالتفصيل (على عضو أو إداري أو موقف حصل)، وهتتراجع بسرية." },
+  report: { label: "بلاغ", emoji: "🚨", desc: "اكتب بلاغك مع اسم العضو والدليل (صور أو روابط) لو متاح." },
+  suggestion: { label: "اقتراح", emoji: "💡", desc: "اكتب اقتراحك للسيرفر، وفريق الإدارة هيرد عليك." },
+  other: { label: "استفسار / أخرى", emoji: "💬", desc: "اكتب استفسارك أو طلبك، وفريق الدعم هيرد عليك قريب." },
 };
 
 function ticketPanelPayload(title, description) {
@@ -463,8 +476,12 @@ async function openTicket(guild, user, typeKey) {
   const embed = new EmbedBuilder()
     .setColor(EMBED_COLOR)
     .setTitle(`${type.emoji} ${type.label}`)
-    .setDescription("اكتب مشكلتك أو طلبك بالتفصيل، وفريق الدعم هيرد عليك قريب.");
+    .setDescription(type.desc);
   await channel.send({ content: `${user} <@&${t.staffRole}>`, embeds: [embed], components: [row] });
+  const inbox = t.log && guild.channels.cache.get(t.log);
+  if (inbox) {
+    inbox.send("🎫 تذكرة جديدة (" + type.emoji + " " + type.label + ") من " + user + " — " + channel).catch(() => {});
+  }
   return { channel };
 }
 
@@ -925,6 +942,8 @@ client.on(Events.MessageCreate, async (message) => {
 
     if (Object.hasOwn(commands, cmd)) {
       try {
+        const denied = await protection.guardMessage(message, cmd);
+        if (denied) return message.reply(denied);
         await commands[cmd](message, args, perms);
       } catch (err) {
         console.error(err);
@@ -933,6 +952,9 @@ client.on(Events.MessageCreate, async (message) => {
       return;
     }
   }
+
+  // 1.5) نظام الحماية الكامل (كلمات ممنوعة / منشن جماعي / كابيتال)
+  if (await protection.screenMessage(message)) return;
 
   // 2) حماية الأعضاء العاديين (الأونر وأصحاب Manage Roles مستثنون)
   if (!perms.canGiveRoles) {
@@ -983,7 +1005,11 @@ client.on(Events.MessageCreate, async (message) => {
 });
 
 // أوامر السلاش (/) — موجودة في ملف slash.js
+const protection = require("./protection")({ client, ownerID, guildCfg, scheduleSave, EMBED_COLOR, BOT_NAME });
 require("./slash")({
+  extraCommands: protection.commands,
+  extraHandlers: protection.handlers,
+  guard: protection.guardInteraction,
   client,
   ownerID,
   guildCfg,
