@@ -78,8 +78,22 @@ module.exports = function setupProtection(ctx) {
     userId === client.user.id ||
     pc(guild.id).whitelist.includes(userId);
 
-  // تحت رتبة البوت؟ (اللي فوق البوت أو زيّه بره نطاق الحماية)
-  const isBelowBot = (guild, member) => member.roles.highest.position < guild.members.me.roles.highest.position;
+  // منع التخريب: بس صاحب السيرفر والبوت والقائمة البيضاء مستثنيين.
+  // OWNER_ID بيتعامل زي أي حد حسب رتبته (تحت البوت = الحماية عليه، فوقه = بره الحماية).
+  const isTrustedNuke = (guild, userId) =>
+    userId === guild.ownerId || userId === client.user.id || pc(guild.id).whitelist.includes(userId);
+
+  const getMe = async (guild) => guild.members.me ?? (await guild.members.fetchMe());
+  const botTopOf = async (guild) => (await getMe(guild)).roles.highest.position;
+
+  // آخر الأحداث اللي الحماية شافتها (بتظهر في /protect check)
+  const lastEvents = new Map();
+  function note(guild, text) {
+    const list = lastEvents.get(guild.id) || [];
+    list.push({ t: Math.floor(Date.now() / 1000), text });
+    if (list.length > 6) list.shift();
+    lastEvents.set(guild.id, list);
+  }
 
   async function log(guild, title, description, color = 0xff5555) {
     const p = pc(guild.id);
@@ -279,19 +293,20 @@ module.exports = function setupProtection(ctx) {
   async function findEntry(guild, type, targetId) {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await sleep(700 * attempt); // سجل التدقيق ساعات بيتأخر ثانية
-      const logs = await guild.fetchAuditLogs({ type, limit: 6 }).catch(() => null);
+      const logs = await guild.fetchAuditLogs({ type, limit: 10 }).catch(() => null);
       if (!logs) {
+        note(guild, "❌ مقدرتش أقرا سجل التدقيق (محتاج صلاحية View Audit Log)");
         if (Date.now() - (auditWarned.get(guild.id) || 0) > 3600000) {
           auditWarned.set(guild.id, Date.now());
           log(guild, "تحذير", "مقدرتش أقرا سجل التدقيق. اديني صلاحية **View Audit Log** عشان الحماية تشتغل.", 0xffaa00);
         }
         return null;
       }
-      const entry = logs.entries.find(
-        (e) => (e.targetId ?? e.target?.id) === targetId && Date.now() - e.createdTimestamp < 15000
-      );
+      // الـ id بتاع الروم/الرولة فريد، فأحدث حدث عليه هو اللي إحنا عايزينه (من غير الاعتماد على الساعة)
+      const entry = logs.entries.find((e) => (e.targetId ?? e.target?.id) === targetId);
       if (entry) return entry;
     }
+    note(guild, "⚠️ الحدث حصل بس مش لاقي منفّذه في سجل التدقيق");
     return null;
   }
 
@@ -299,7 +314,7 @@ module.exports = function setupProtection(ctx) {
   async function stripExecutor(guild, userId, reason) {
     const member = await guild.members.fetch(userId).catch(() => null);
     if (!member) return "العضو مش موجود في السيرفر.";
-    if (!isBelowBot(guild, member)) {
+    if (member.roles.highest.position >= (await botTopOf(guild))) {
       return "⚠️ رتبته أعلى من (أو زي) رتبة البوت فمقدرتش أشيل رولاته. ارفع رتبة البوت فوقه.";
     }
     const all = member.roles.cache.filter((r) => !r.managed && r.id !== guild.id);
@@ -321,13 +336,15 @@ module.exports = function setupProtection(ctx) {
   const counters = new Map();
 
   async function guardAction(guild, { type, targetId, label, limit = 1, undo, exempt }) {
-    if (!pc(guild.id).features.antinuke) return;
-    if (exempt?.()) return;
+    if (!pc(guild.id).features.antinuke) return note(guild, `${label}: اتجاهل (منع التخريب مقفول)`);
+    if (exempt?.()) return note(guild, `${label}: اتجاهل (روم تذكرة أو رولة بوت)`);
 
     const entry = await findEntry(guild, type, targetId);
     if (!entry?.executor) return;
     const uid = entry.executor.id;
-    if (isTrusted(guild, uid)) return;
+    if (isTrustedNuke(guild, uid)) {
+      return note(guild, `${label}: المنفّذ <@${uid}> مستثنى (صاحب السيرفر أو البوت أو القائمة البيضاء)`);
+    }
 
     if (limit > 1) {
       const key = `${guild.id}:${uid}:${label}`;
@@ -335,7 +352,7 @@ module.exports = function setupProtection(ctx) {
       const list = (counters.get(key) || []).filter((t) => now - t < BAN_WINDOW);
       list.push(now);
       counters.set(key, list);
-      if (list.length < limit) return;
+      if (list.length < limit) return note(guild, `${label}: <@${uid}> (${list.length}/${limit})`);
       counters.delete(key);
     }
 
@@ -348,6 +365,7 @@ module.exports = function setupProtection(ctx) {
         undone = `\n⚠️ معرفتش أرجّع اللي اتغيّر: ${err.message}`;
       }
     }
+    note(guild, `${label}: <@${uid}> — ${result.split("\n")[0]}`);
     log(guild, "🚨 محاولة تخريب", `<@${uid}> عمل **${label}**.\n${result}${undone}`);
     guild
       .fetchOwner()
@@ -450,6 +468,31 @@ module.exports = function setupProtection(ctx) {
   );
 
   // ----------------------------------------------------------
+  // بعد التشغيل: نتأكد إن أوامر السلاش ظاهرة، ولو لأ نبلّغك بالسبب
+  // ----------------------------------------------------------
+  const VERIFY_DELAY = process.env.PROTECT_VERIFY_DELAY ? Number(process.env.PROTECT_VERIFY_DELAY) : 15000;
+
+  client.once(Events.ClientReady, async () => {
+    const link = `https://discord.com/oauth2/authorize?client_id=${client.user.id}&scope=bot%20applications.commands&permissions=8`;
+    console.log(`🔗 لينك دعوة البوت (فيه صلاحية أوامر السلاش): ${link}`);
+    await sleep(VERIFY_DELAY);
+
+    for (const guild of client.guilds.cache.values()) {
+      const cmds = await guild.commands.fetch().catch((err) => err);
+      if (cmds instanceof Error || !cmds.some((c) => c.name === "protect")) {
+        const why = cmds instanceof Error ? cmds.message : "الأوامر مش متسجلة";
+        const msg =
+          `⚠️ أوامر السلاش مش ظاهرة في سيرفر "${guild.name}" (${why}).\n` +
+          `الحل: افتح اللينك ده واعمل Authorize للسيرفر (من غير ما تطرد البوت)، وبعدين اعمل Restart:\n${link}`;
+        console.error(msg);
+        if (ownerID) client.users.fetch(ownerID).then((u) => u.send(msg)).catch(() => {});
+      } else {
+        console.log(`✅ أوامر السلاش ظاهرة في "${guild.name}" (${cmds.size} أمر).`);
+      }
+    }
+  });
+
+  // ----------------------------------------------------------
   // أوامر السلاش
   // ----------------------------------------------------------
   const commands = [
@@ -499,6 +542,12 @@ module.exports = function setupProtection(ctx) {
           )
       )
       .addSubcommand((s) => s.setName("raidstop").setDescription("إيقاف وضع الريد فورًا"))
+      .addSubcommand((s) =>
+        s
+          .setName("check")
+          .setDescription("فحص الحماية: ليه اشتغلت أو ما اشتغلتش (ممكن تختار عضو)")
+          .addUserOption((o) => o.setName("member").setDescription("عضو تفحص هل الحماية هتمسكه"))
+      )
       .addSubcommand((s) =>
         s
           .setName("restore")
@@ -611,7 +660,7 @@ module.exports = function setupProtection(ctx) {
 
       if (sub === "status") {
         const on = (v) => (v ? "✅" : "⛔");
-        const botRole = i.guild.members.me.roles.highest;
+        const botRole = (await getMe(i.guild)).roles.highest;
         const embed = new EmbedBuilder()
           .setColor(EMBED_COLOR)
           .setTitle("🛡️ إعدادات الحماية")
@@ -665,6 +714,47 @@ module.exports = function setupProtection(ctx) {
         return reply(i, "تم إيقاف وضع الريد.");
       }
 
+      if (sub === "check") {
+        const me = await getMe(i.guild);
+        const botTop = me.roles.highest.position;
+        const yes = (v, text) => `${v ? "✅" : "❌"} ${text}`;
+        const out = [
+          `رتبة البوت: **${me.roles.highest.name}** (موقعها ${botTop})`,
+          yes(me.permissions.has(P.ViewAuditLog), "View Audit Log (ضروري عشان يعرف مين مسح)"),
+          yes(me.permissions.has(P.ManageRoles), "Manage Roles (عشان يسحب الرولات)"),
+          yes(me.permissions.has(P.ManageChannels), "Manage Channels (عشان يرجّع الرومات)"),
+          yes(p.features.antinuke, "منع التخريب شغال"),
+          p.log ? `✅ روم اللوج: <#${p.log}>` : "⚠️ روم اللوج مش محدد (`/protect log`)",
+        ];
+
+        const target = i.options.getMember("member");
+        if (target) {
+          out.push("", `**فحص ${target}:**`);
+          const dangerousRoles = target.roles.cache.filter(
+            (r) => !r.managed && r.id !== i.guild.id && DANGEROUS.some((f) => r.permissions.has(f))
+          );
+          if (target.id === i.guild.ownerId) {
+            out.push("❌ ده **صاحب السيرفر**: ديسكورد مش بيسمح بتقييده، فالحماية مش هتمسكه أبدًا. جرّب بحساب تاني.");
+          } else if (pc(i.guild.id).whitelist.includes(target.id)) {
+            out.push("❌ في **القائمة الموثوقة** فالحماية مستثنياه.");
+          } else if (target.roles.highest.position >= botTop) {
+            out.push(`❌ أعلى رتبة عنده (**${target.roles.highest.name}**، موقعها ${target.roles.highest.position}) فوق أو زي رتبة البوت، فالحماية مش بتلمسه. ارفع رولة البوت فوقها لو عايز تحميه.`);
+          } else {
+            out.push(`✅ رتبته (**${target.roles.highest.name}**، موقعها ${target.roles.highest.position}) تحت البوت، فالحماية **هتمسكه**.`);
+            out.push(
+              dangerousRoles.size
+                ? `لو مسح روم هيتسحب منه: ${dangerousRoles.map((r) => r.name).join("، ")}`
+                : "لو مسح روم هيتسحب منه كل رولاته (مفيش عنده رولة بصلاحيات خطيرة)."
+            );
+          }
+        }
+
+        const events = lastEvents.get(i.guild.id) || [];
+        out.push("", "**آخر أحداث وصلت للحماية:**");
+        out.push(...(events.length ? events.map((e) => `<t:${e.t}:R> ${e.text}`) : ["لسه ما وصلش أي حدث (امسح روم تجريبي بحساب تاني وشوف)."]));
+        return reply(i, out.join("\n"));
+      }
+
       if (sub === "restore") {
         if (!isTop(i)) return reply(i, "الأمر ده للأونر فقط.");
         const user = i.options.getUser("user", true);
@@ -672,7 +762,7 @@ module.exports = function setupProtection(ctx) {
         if (!rec) return reply(i, "مفيش رولات متشالة من العضو ده.");
         const member = await i.guild.members.fetch(user.id).catch(() => null);
         if (!member) return reply(i, "العضو مش موجود في السيرفر.");
-        const botTop = i.guild.members.me.roles.highest.position;
+        const botTop = await botTopOf(i.guild);
         const roles = rec.roles.filter((id) => {
           const r = i.guild.roles.cache.get(id);
           return r && !r.managed && r.position < botTop;
@@ -688,7 +778,7 @@ module.exports = function setupProtection(ctx) {
       if (!can(i, P.ManageGuild)) return reply(i, "مش معاك صلاحية Manage Server.");
       const cfg = guildCfg(i.guild.id);
       const sub = i.options.getSubcommand();
-      const botTop = i.guild.members.me.roles.highest.position;
+      const botTop = await botTopOf(i.guild);
 
       if (sub === "off") {
         cfg.autoRole = null;
